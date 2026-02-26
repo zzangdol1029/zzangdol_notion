@@ -1,0 +1,276 @@
+#######################################################
+#         PostgreSQL 신규 서버 구축 표준 절차
+#######################################################
+
+PostgreSQL 15 이상
+리눅스 환경 (/var/lib/pgsql 기준)
+예시 DB명: kistibbpd
+예시 IP: 192.168.10.50
+예시 PORT: 5432
+OS 사용자: postgres
+
+
+1. 데이터베이스 생성
+   목적: 운영용 DB kistibbpd 생성 (기본 locale, encoding: UTF8)
+   명령: psql-U postgres -p 5432 -h 127.0.0.1
+
+<sql>
+-- 데이터베이스 생성
+CREATE DATABASE kistibbpd
+  WITH OWNER = postgres
+       ENCODING = 'UTF8'
+       LC_COLLATE = 'en_US.UTF-8'
+       LC_CTYPE = 'en_US.UTF-8'
+       TABLESPACE = pg_default
+       CONNECTION LIMIT = -1;
+
+\c kistibbpd
+
+2. 테이블스페이스 생성
+    목적: bio, stdm 스키마의 데이터파일과 인덱스를 물리적으로 분리하여 I/O 분산.
+    사전 작업: 
+
+# 디스크 경로 예시 
+# 디렉토리 생성 (root 권한)
+sudo mkdir -p /data/pg_ts/ts_bio_data
+sudo mkdir -p /data/pg_ts/ts_bio_idx
+sudo mkdir -p /data/pg_ts/ts_stdm_data
+sudo mkdir -p /data/pg_ts/ts_stdm_idx
+
+# 소유자 및 권한 변경
+sudo mkdir -p /data/pg_ts/ts_bio_data
+sudo mkdir -p /data/pg_ts/ts_bio_idx
+sudo mkdir -p /data/pg_ts/ts_stdm_data
+sudo mkdir -p /data/pg_ts/ts_stdm_idx
+
+sudo chown -R postgres:postgres /data/pg_ts
+sudo chmod 700 -R /data/pg_ts
+sudo chown postgres:postgres /data/pg_ts/ts_bio_data
+sudo chmod 700 /data/pg_ts/ts_bio_data
+sudo chown postgres:postgres /data/pg_ts/ts_bio_idx
+sudo chmod 700 /data/pg_ts/ts_bio_idx
+
+sudo chown postgres:postgres /data/pg_ts/ts_stdm_data
+sudo chmod 700 /data/pg_ts/ts_stdm_data
+sudo chown postgres:postgres /data/pg_ts/ts_stdm_idx
+sudo chmod 700 /data/pg_ts/ts_stdm_idx
+
+
+   SQL 명령: 
+
+<sql>
+-- bio schema용
+CREATE TABLESPACE ts_bio_data LOCATION '/data/pg_ts/ts_bio_data';
+CREATE TABLESPACE ts_bio_idx  LOCATION '/data/pg_ts/ts_bio_idx';
+
+-- stdm schema용
+CREATE TABLESPACE ts_stdm_data LOCATION '/data/pg_ts/ts_stdm_data';
+CREATE TABLESPACE ts_stdm_idx  LOCATION '/data/pg_ts/ts_stdm_idx';
+
+  
+   TABLESPACE 변경:
+<sql>
+ALTER TABLE stdm.tms_std_domn_reg_rqstdoc_m           SET TABLESPACE ts_stdm_data;
+ALTER INDEX stdm.pk_tms_std_domn_reg_rqstdoc_m        SET TABLESPACE ts_stdm_idx;
+
+-- 확인 --    
+SELECT n.nspname AS schema,
+       c.relname AS object,
+       CASE c.relkind
+           WHEN 'r' THEN 'table'
+           WHEN 'i' THEN 'index'
+           ELSE c.relkind::text
+       END AS type,
+       COALESCE(t.spcname, 'pg_default') AS tablespace
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+LEFT JOIN pg_tablespace t ON c.reltablespace = t.oid
+WHERE n.nspname IN ('bio', 'stdm')
+ORDER BY n.nspname, type, c.relname;
+
+-- 일괄변경(임시)
+-- select * from stdm.fn_row_set_tablespace('bio');
+    SELECT n.nspname AS schema
+         , c.relname AS object
+         , CASE WHEN c.relkind = 'r' THEN
+                     CASE WHEN EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = c.oid)
+                          THEN 'partition (child table)'
+                          ELSE 'table'
+                     END
+                WHEN c.relkind = 'i' THEN 'index'
+                ELSE c.relkind::text
+           END AS type
+         , CASE c.relkind
+                WHEN 'r' THEN format('ALTER TABLE %I.%I SET TABLESPACE ts_%s_data;', n.nspname, c.relname, n.nspname)
+                WHEN 'i' THEN format('ALTER INDEX %I.%I SET TABLESPACE ts_%s_idx;' , n.nspname, c.relname, n.nspname)
+           END AS set_ddl
+      FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+           LEFT JOIN pg_tablespace t ON t.oid = c.reltablespace
+     WHERE c.relkind IN ('r','i')
+       AND n.nspname ilike p_schm_nm
+       AND (t.spcname IS NULL OR t.spcname NOT LIKE 'ts_%')  -- 기본 tablespace에 있는 경우만
+     ORDER BY 
+           n.nspname
+         , type
+         , c.relname;
+
+
+
+3. 사용자 계정 생성
+    목적: 운영 구조에 맞게 3계층 권한 �      -- 1) 슈퍼유저 (관리자)
+       CREATE ROLE bbpown WITH LOGIN PASSWORD 'own@1234' SUPERUSER;
+
+       -- 2) 응용계정 (개발/유지보수)
+       CREATE ROLE bbpapp WITH LOGIN PASSWORD 'app@1234'  NOCREATEDB NOCREATEROLE NOINHERIT NOSUPERUSER;
+
+       -- 3) 서비스계정 (운영앱 접속)
+       CREATE ROLE bbpsvc WITH LOGIN PASSWORD 'svc@1234'  NOCREATEDB NOCREATEROLE NOINHERIT NOSUPERUSER;
+
+  
+4. 스키마 생성
+     목적: 업무 구분별로 스키마 구조화 (기본 tablespace 지정 포함)
+   SQL 명령:
+
+<sql>
+-- 생성을 bbpown이 수행
+\c kistibbpd bbpown
+
+-- bio, stdm
+CREATE SCHEMA IF NOT EXISTS bio      AUTHORIZATION bbpapp;
+CREATE SCHEMA IF NOT EXISTS stdm     AUTHORIZATION bbpapp;
+
+-- dev, tmp
+CREATE SCHEMA IF NOT EXISTS dev      AUTHORIZATION bbpapp;
+CREATE SCHEMA IF NOT EXISTS tmp      AUTHORIZATION bbpapp;
+
+-- 테이블 생성 권한 제거 REVOKE (운영DB 기준)
+REVOKE CREATE ON SCHEMA bio  FROM bbpapp;
+REVOKE CREATE ON SCHEMA stdm FROM bbpapp;
+
+-- 스키마 접근 권한 USAGE
+GRANT USAGE ON SCHEMA bio  TO bbpsvc;
+GRANT USAGE ON SCHEMA stdm TO bbpsvc;
+GRANT USAGE ON SCHEMA dev  TO bbpsvc;
+GRANT USAGE ON SCHEMA tmp  TO bbpsvc;
+
+-- EXTENSIONS SCHEMA
+CREATE SCHEMA IF NOT EXISTS pgagent  AUTHORIZATION bbpown;
+CREATE SCHEMA IF NOT EXISTS cron     AUTHORIZATION bbpown;
+CREATE SCHEMA IF NOT EXISTS jobmon   AUTHORIZATION bbpown;
+
+
+5. 기본권한 설정
+   2-1. 개요
+      bbpown이 전체를 통제하고,
+      bbpapp은 개발용 DML/프로시저 작업 중심,
+      bbpsvc는 운영 실행 전용(조회·수행만) 역할.
+
+         이 구성을 바탕으로 새로운 객체 생성 시 자동으로 동일한 권한이 부여되도록 하는 기본권한 스크립트(ALTER DEFAULT PRIVILEGES) 구성.
+         즉, bbpapp이 새 객체를 생성하면, bbpsvc와 bbpapp이 필요한 권한을 자동으로 받게 됨.
+
+   2-2. 기본권한 자동설정 스크립트
+
+<sql>
+-- =============================================================
+-- ■  기본권한 자동 설정 (Default Privileges)
+-- 목적: 새로운 객체 생성 시 동일 권한 자동 부여
+-- 작성자: ChatGPT (for JEONG JAEHONG)
+-- =============================================================
+
+-- 1. 스키마별 기본권한 설정 (bbpapp이 생성하는 객체 기준)
+-- 적용 스키마: public, bio, stdm, dev, tmp
+DO $$
+DECLARE
+    s TEXT;
+BEGIN
+    FOR s IN SELECT unnest(ARRAY['public','bio','stdm','dev','tmp'])
+    LOOP
+        -- -----------------------------------------------------
+        -- 테이블: DML 권한 자동 부여 (bbpsvc)
+        EXECUTE format($f$
+            ALTER DEFAULT PRIVILEGES FOR ROLE bbpapp IN SCHEMA %I
+            GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO bbpsvc;
+        $f$, s);
+
+        -- -----------------------------------------------------
+        -- 시퀀스: 조회 및 사용 권한 자동 부여 (bbpsvc)
+        EXECUTE format($f$
+            ALTER DEFAULT PRIVILEGES FOR ROLE bbpapp IN SCHEMA %I
+            GRANT USAGE, SELECT ON SEQUENCES TO bbpsvc;
+        $f$, s);
+
+        -- -----------------------------------------------------
+        -- 함수 및 프로시저: 실행 권한 자동 부여 (bbpsvc)
+        EXECUTE format($f$
+            ALTER DEFAULT PRIVILEGES FOR ROLE bbpapp IN SCHEMA %I
+            GRANT EXECUTE ON FUNCTIONS TO bbpsvc;
+        $f$, s);
+
+        -- -----------------------------------------------------
+        -- 사용자 정의 타입: 사용 권한 자동 부여 (bbpsvc)
+        EXECUTE format($f$
+            ALTER DEFAULT PRIVILEGES FOR ROLE bbpapp IN SCHEMA %I
+            GRANT USAGE ON TYPES TO bbpsvc;
+        $f$, s);
+    END LOOP;
+END$$;
+
+-- =============================================================
+-- ⚠️ 참고:
+-- 1. 기존 객체에는 영향 없음 (새로 생성되는 객체에만 적용)
+-- 2. bbpown은 superuser이므로 별도 설정 불필요
+-- 3. 이 스크립트 실행은 superuser(bbpown) 또는 bbpapp 계정에서�체에만 적용)
+-- 2. bbpown은 superuser이므로 별도 설정 불필요
+-- 3. 이 스크립트 실행은 superuser(bbpown) 또는 bbpapp 계정에서 수행 가능
+-- =============================================================
+
+   2-3. 실행 가이드
+       1) bbpown 또는 bbpapp 계정으로 로그인
+          psql -U bbpown -d <database_name>
+           2) 위 스크립트 전체를 실행
+          - 복사 후 붙여넣기 
+            scp default_privileges_bbpapp.sql postgres@192.168.0.10:/home/postgres/
+            ls -l /home/postgres/default_privileges_bbpapp.sql 
+            psql -U bbpown -d bbpown -f /home/postgres/default_privileges_bbpapp.sql
+            ( 내부 명령:  \i /home/postgres/default_privileges_bbpapp.sql)
+
+         
+       3) 적용 확인
+          SELECT defaclrole::regrole AS role,
+                 defaclnamespace::regnamespace AS schema,
+                 defaclobjtype AS obj_type,
+                 defaclacl AS privileges
+            FROM pg_default_acl
+           WHERE defaclrole::text IN ('bbpapp');
+
+
+6. Extensions 패키지 설치
+     목적:운영 필수 확장 모듈 설치 및 관리 스키마 설정. (외부 모듈은 이미 설치되어 있다고 가정.)
+   SQL 명령:
+
+<sql>
+\c kistibbpd bbpown
+
+CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE EXTENSION IF NOT EXISTS pg_buffercache;
+CREATE EXTENSION IF NOT EXISTS pg_prewarm;
+CREATE EXTENSION IF NOT EXISTS dblink;
+CREATE EXTENSION IF NOT EXISTS postgres_fdw;
+CREATE EXTENSION IF NOT EXISTS file_fdw;
+
+-- Job 관련
+CREATE EXTENSION IF NOT EXISTS pgagent   SCHEMA pgagent;
+CREATE EXTENSION IF NOT EXISTS pg_cron   SCHEMA cron;
+CREATE EXTENSION IF NOT EXISTS pg_jobmon SCHEMA jobmon;
+
+-- 성능힌트 모듈
+CREATE EXTENSION IF NOT EXISTS pg_hint_plan;
+
+🔹 pgagent, cron, jobmon 등은 전용 스키마를 지정함.
+🔹 pg_stat_statements는 postgresql.conf 에서 shared_preload_libraries 에 반드시 등록되어야 합니다.
+    shared_preload_libraries = 'pg_stat_statements,pg_hint_plan,pg_cron' 
+
+7. Job Scheduler (pgAgent) 등록 
+   원본DB와 동일하게 수동으로 설정 또는 스�

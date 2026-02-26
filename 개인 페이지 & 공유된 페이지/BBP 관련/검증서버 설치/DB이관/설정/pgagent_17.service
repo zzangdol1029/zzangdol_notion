@@ -1,0 +1,20 @@
+[Unit]
+Description=PgAgent for PostgreSQL 17
+After=network.target
+
+[Service]
+Type=simple
+User=pgagent
+Group=pgagent
+EnvironmentFile=/etc/pgagent/pgagent_17.conf
+ExecStart=/usr/bin/pgagent_17 -f hostaddr=127.0.0.1 port=15432 dbname=kistibbpd user=bbpown
+KillMode=mixed
+KillSignal=SIGINT
+Restart=on-failure
+TimeoutSec=300
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pgagent_17
+
+[Install]
+WantedBy=multi-user.target

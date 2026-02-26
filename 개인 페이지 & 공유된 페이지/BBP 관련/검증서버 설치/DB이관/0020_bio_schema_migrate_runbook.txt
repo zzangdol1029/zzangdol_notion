@@ -1,0 +1,207 @@
+# PostgreSQL bio 스키마 이관 런북 (역할 분리 버전: root vs postgres)
+
+본 문서는 bio 스키마만 “통째로”(DDL+DATA+인덱스+제약+뷰/함수/프로시저 포함) 이관.
+운영상 안전하게 수행하기 위해 작업 주체를 **root** / **postgres(OS 계정)** 로 분리해 정리한 런북입니다.
+
+======================================================================
+[0] 공통 사전 정보
+----------------------------------------------------------------------
+- 원본 DB: kistibbpd
+- 대상 DB: migdb
+- 대상 DB에 bio 스키마를 “선행 생성” (복원 시 SCHEMA 생성문 충돌 회피)
+- 포트: 15432 (필요 시 변경)
+- 기본 접속 계정: bbpown
+- 백업 파일 보관 경로: /home/postgres/backups
+- 바이너리 경로: /usr/pgsql-17/bin  (필요 시 변경)
+
+======================================================================
+[1] root 계정에서 수행
+----------------------------------------------------------------------
+1) 패키지 설치(필요 시)
+   # RHEL/CentOS/AlmaLinux 계열 예시
+   dnf install -y postgresql17 postgresql17-server postgresql17-contrib
+   # pgAgent / 기타 확장 모듈이 필요하면 적절히 추가 설치
+
+2) 서비스 관리(필요 시)
+   systemctl enable postgresql-17
+   systemctl start postgresql-17
+
+3) 디렉터리/권한 준비
+   # 백업 보관 디렉터리 생성 및 소유권 부여
+   mkdir -p /home/postgres/backups
+   chown -R postgres:postgres /home/postgres/backups
+   chmod 750 /home/postgres/backups
+
+4) (선택) pgAgent를 서비스로 운영 시 사용자 확인
+   # pgagent 서비스가 postgres 사용자로 동작하도록 override (이미 적용되어 있으면 생략)
+   mkdir -p /etc/systemd/system/pgagent_17.service.d
+   cat >/etc/systemd/system/pgagent_17.service.d/override.conf <<'EOF'
+[Service]
+User=postgres
+Group=postgres
+WorkingDirectory=/
+EOF
+   systemctl daemon-reload
+   systemctl restart pgagent_17
+   systemctl status pgagent_17
+
+======================================================================
+[2] postgres 계정에서 수행
+----------------------------------------------------------------------
+(주의) 아래 모든 명령은 postgres OS 계정에서 실행합니다.
+       su - postgres    로 전환 후 진행
+
+2-1) .pgpass 설정 (비번 프롬프트 없이 자동 접속)
+-----------------------------------------------
+cat > ~/.pgpass <<'EOF'
+127.0.0.1:15432:*:bbpown:비밀번호
+EOF
+chmod 600 ~/.pgpass
+
+# 테스트
+psql -h 127.0.0.1 -p 15432 -U bbpown -d postgres -c "select 1"
+
+2-2) 환경 변수 설정 (세션당 1회)
+--------------------------------
+export PG_BIN=/usr/pgsql-17/bin
+export SRC_HOST=127.0.0.1
+export SRC_PORT=15432
+export SRC_DB=kistibbpd
+export SRC_USER=bbpown
+export DST_HOST=127.0.0.1
+export DST_PORT=15432
+export DST_DB=migdb
+export DST_USER=bbpown
+export STAMP=$(date +%Y%m%d%H%M)
+export DUMP=/home/postgres/backups/${SRC_DB}_full_${STAMP}.backup
+export TOC=/tmp/toc_full.list
+
+
+2-3) bio,stdm schema “통째로” 덤프 (DDL+DATA 포함)
+-----------------------------------------------
+$PG_BIN/pg_dump -h $SRC_HOST -p $SRC_PORT -U $SRC_USER -d $SRC_DB -Fc --no-owner --no-privileges -f "$DUMP"
+
+# bio,stdm 만 dump 시
+# $PG_BIN/pg_dump -h $SRC_HOST -p $SRC_PORT -U $SRC_USER -d $SRC_DB -Fc --no-owner --no-privileges --schema=bio --schema=stdm -f "$DUMP"
+
+
+2-4) 대상 DB 및 bio 스키마 선행 생성
+------------------------------------
+# 대상 DB가 없으면 생성(권한 없으면 root가 createdb 또는 postgres 슈퍼유저로 생성)
+# $PG_BIN/dropdb -h $DST_HOST -p $DST_PORT -U $DST_USER $DST_DB 2>/dev/null || true
+$PG_BIN/createdb -h $DST_HOST -p $DST_PORT -U $DST_USER $DST_DB 2>/dev/null || true
+
+# bio 스키마 미리 생성 + 권한
+
+$PG_BIN/psql -h $DST_HOST -p $DST_PORT -U $DST_USER -d $DST_DB <<'SQL'
+CREATE SCHEMA IF NOT EXISTS bio  AUTHORIZATION bbpown;
+CREATE SCHEMA IF NOT EXISTS stdm AUTHORIZATION bbpown;
+GRANT USAGE, CREATE ON SCHEMA bio  TO bbpown;
+GRANT USAGE, CREATE ON SCHEMA stdm TO bbpown;
+ALTER SCHEMA bio  OWNER TO bbpown;
+ALTER SCHEMA stdm OWNER TO bbpown;
+SQL
+
+# 또는 기존 복원대상 schema를 비운다.
+
+DO
+$$
+DECLARE
+    obj RECORD;
+BEGIN
+    -- 테이블, 뷰, 시퀀스, 함수 등 모든 객체 삭제
+    FOR obj IN
+        SELECT 'DROP ' || 
+               CASE 
+                   WHEN c.relkind = 'r' THEN 'TABLE '
+                   WHEN c.relkind = 'v' THEN 'VIEW '
+                   WHEN c.relkind = 'm' THEN 'MATERIALIZED VIEW '
+                   WHEN c.relkind = 'S' THEN 'SEQUENCE '
+                   WHEN c.relkind = 'f' THEN 'FOREIGN TABLE '
+                   ELSE ''
+               END || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || ' CASCADE;' AS ddl
+          FROM pg_class c
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'your_schema_name'  -- 변경
+           AND c.relkind IN ('r','v','m','S','f')
+    LOOP
+        EXECUTE obj.ddl;
+    END LOOP;
+
+    -- 함수, 프로시저 삭제
+    FOR obj IN
+        SELECT 'DROP ' || routine_type || ' ' || quote_ident(routine_schema) || '.' || quote_ident(routine_name) || '(' ||
+               pg_get_function_identity_arguments(p.oid) || ') CASCADE;' AS ddl
+          FROM information_schema.routines r
+          JOIN pg_proc p ON r.specific_name = p.proname || '_' || p.oid
+         WHERE routine_schema = 'your_schema_name' -- 변경
+    LOOP
+        EXECUTE obj.ddl;
+    END LOOP;
+END
+$$;
+
+
+
+
+2-5) TOC 생성 및 SCHEMA bio,stdm 생성문만 주석 처리
+-------------------------------------------------
+# TOC 파일 생성
+$PG_BIN/pg_restore --list "$DUMP" > "$TOC"
+
+# bio 스키마 생성 줄만 주석 처리
+sed -i -E '/SCHEMA - (bio|stdm)/ s/^/; /' "$TOC"
+
+# 확인 (맨 앞에 세미콜론 붙었는지 확인)
+grep -E "SCHEMA - (bio|stdm)" "$TOC"
+
+
+2-6) 복원 (순차 → 필요 시 병렬)
+-------------------------------
+# 1차: 순차로 의존성 확인
+$PG_BIN/pg_restore --use-list="$TOC" -h $DST_HOST -p $DST_PORT -U $DST_USER -d $DST_DB -j1 -v -e --no-owner --role=$DST_USER --schema=stdm --schema=bio "$DUMP"
+
+# (선택) 성능 필요 시 병렬 재실행
+$PG_BIN/pg_restore --use-list="$TOC" -h $DST_HOST -p $DST_PORT -U $DST_USER -d $DST_DB -j4 -e --no-owner --role=$DST_USER --schema=stdm --schema=bio "$DUMP"
+
+2-7) 검증
+-------------------------------
+
+# 빠른 점검 순서
+# 0) 지금 접속 중인 DB가 맞는지 확인
+$PG_BIN/psql -h $DST_HOST -p $DST_PORT -U $DST_USER -d $DST_DB -Atc 'select current_database();'
+
+# 1) bio 스키마 존재 확인
+$PG_BIN/psql -h $DST_HOST -p $DST_PORT -U $DST_USER -d $DST_DB -c '\dn+ bio'
+
+# 2) 테이블 개수
+$PG_BIN/psql -h $DST_HOST -p $DST_PORT -U $DST_USER -d $DST_DB \
+  -c "SELECT count(*) FROM information_schema.tables WHERE table_schema='bio' AND table_type='BASE TABLE';"
+
+# 3) bio 테이블 목록 (메타 커맨드: 싱글쿼트 권장)
+$PG_BIN/psql -h $DST_HOST -p $DST_PORT -U $DST_USER -d $DST_DB -c '\dt+ bio.*'
+
+# 4) bio 스키마에 있는 뷰 확인
+$PG_BIN/psql -h $DST_HOST -p $DST_PORT -U $DST_USER -d $DST_DB \
+  -c "SELECT schemaname, viewname FROM pg_catalog.pg_views WHERE schemaname='bio' ORDER BY 2;"
+
+# 6) bio 스키마에 있는 MV 확인
+
+ $PG_BIN/psql -h $DST_HOST -p $DST_PORT -U $DST_USER -d $DST_DB -c "SELECT matviewowner, schemaname, matviewname FROM pg_catalog.pg_matviews WHERE schemaname='bio' ORDER BY matviewname;"
+
+# 7) bio 스키마 함수 일부 확인
+$PG_BIN/psql -h $DST_HOST -p $DST_PORT -U $DST_USER -d $DST_DB \
+  -c "SELECT proname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='bio' LIMIT 10;"
+
+
+
+======================================================================
+[3] 운영 팁 및 주의
+----------------------------------------------------------------------
+- 크로스-스키마 FK/함수 의존성: bio가 다른 스키마를 참조하면 해당 스키마도 이관 또는 사전 설치 필요
+- 기존 동일 이름 객체 존재 시: --clean 옵션 고려 또는 사전 DROP (테스트 환경에서만 신중히)
+- 덤프/복원 일관성: pg_dump는 스냅샷 기반 → DDL 변경은 가급적 덤프 시간에 금지
+- 시퀀스 값 보정: 대량 쓰기 발생 환경이면 복원 후 setval 점검 고려
+- pgAgent/확장/FDW 등은 bio 외 스키마에 속하므로 이 덤프에는 포함되지 않음(대상에서 별도 설치/설정)
+
+끝.

@@ -1,0 +1,374 @@
+########## 목 차 ##################################################
+
+1. LINUX 서버 로컬 ssh 접속
+2. systemd (system daemon)
+3. pgAgent
+4. 로그 수집 및 튜닝 관련 핵심 파라미터(쿼리 로그 수집 포함)
+5. 커넥션 - 상태에 따른 조치방법
+6. 커넥션 - idle 상태 조치방법
+
+
+
+
+
+/********************************************************
+   1. LINUX 서버 로컬 ssh 접속
+********************************************************/
+로컬 ssh 접속 : ssh -p 252 root@192.168.0.54
+             zhRlfl!0104(코끼리!0104)
+
+psql 접속 :  psql -h 192.168.0.54 -p 15432 -U bbpown -d migdb
+             zhRlfl!0104(코끼리!0104)
+
+
+su - postgres 작업계정
+
+postgresql :  ps -ef |grep postgres
+pgagent : ps -ef |grep pgagent
+pgagent 실행 : /usr/bin/pgagent_17 -s /var/log/pgagent_17.log hostaddr=127.0.0.1 dbname=kistibbpd user=bbpown port=15432
+
+postgresql : root계정 에서 systemctl restart postgresql-17.service
+
+postgres 계정 접속 : su - postgres 
+postgresql conf 파일 : /var/lib/pgsql/17/data/postgresql.conf(원본:편집금지)
+                       /var/lib/pgsql/17/data/postgresql_bbp.conf (변경시 편집:원본에 링크 됨)
+postgresql network : /var/lib/pgsql/17/data/pg_hba.conf
+
+top : 서버 메모리, cpu 현황 확인
+
+
+
+/********************************************************
+   2. systemd (system daemon)
+********************************************************/
+1. systemd란? 
+    리눅스 운영체제에서 “서비스(데몬)”를 관리하는 프로그램.
+  systemctl start …, systemctl status … 같은 명령을 쓰는 이유도, 사실은 systemd가 서비스들을 관리하기 때문임.
+
+2. 하는 일
+  1) 부팅 시 필요한 서비스 실행
+    -  전원 켜면 systemd가 가장 먼저 올라와서, 네트워크, DB, 웹서버 같은 서비스들을 차례대로 켭니다.
+ 2) 서비스(데몬) 관리
+   - 시작(start), 중지(stop), 재시작(restart)
+   - 상태(status) 확인
+   - 자동 재시작(Restart=always 같은 옵션)
+   - 부팅 시 자동 실행(enable)
+ 3) 로그 관리
+   - 서비스가 출력하는 메시지를 journal(시스템 로그)에 모읍니다.
+   - 그래서 journalctl -u 서비스명 으로 로그를 볼 수 있죠.
+
+3. 왜 중요한가?
+   예전에는 init.d 라는 스크립트로 서비스들을 관리했는데, 서비스가 많아지면 의존성 관리가 어렵고 자동 재시작 같은 게 힘들었어요.
+  systemd는 이걸 현대적으로 정리한 도구라서 요즘 리눅스 배포판(RHEL, Rocky, Ubuntu 등)은 다 systemd 기반입니다.
+
+4. 관계 그림
+    리눅스 부팅
+     ↓
+   systemd 실행 (PID 1, 시스템의 맨 처음 프로세스)
+     ↓
+   DB, 웹서버, pgAgent, 네트워크 등 서비스들 실행/감시
+     ↓
+    우리는 systemctl 명령으로 systemd에 "이 서비스 켜라/꺼라" 지시
+
+✅ 정리
+systemd = 리눅스에서 모든 서비스(데몬)를 통합 관리하는 프로그램
+우리가 쓰는 systemctl 명령은 systemd에 “이 서비스 좀 켜/꺼/상태 알려줘”라고 요청하는 도구
+PostgreSQL, pgAgent도 결국 systemd가 관리하는 서비스로 실행되고 있는 것
+
+
+/********************************************************
+   3. pgAgent
+********************************************************/
+1 pgAgent systemd 유닛
+
+# /usr/lib/systemd/system/pgagent_17.service
+[Service]
+ExecStart=/usr/bin/pgagent_17 -f hostaddr=127.0.0.1 port=15432 dbname=kistibbpd user=bbpown
+→ systemd가 pgAgent라는 프로그램을 실행하는 방식을 정의
+
+systemd 서비스 파일에만 나오는 설정 항목
+systemctl start pgagent_17 하면 systemd가 저 ExecStart 줄을 실행하는 것
+
+2 pgAgent 운영을 위한 systemctl 필수 명령 5개
+
+  1) 상태 확인
+    systemctl status pgagent_17
+    실행 중인지, 에러는 없는지 확인
+
+  2) 서비스 시작 / 중지 / 재시작
+    systemctl start pgagent_17
+    systemctl stop pgagent_17
+    systemctl restart pgagent_17
+
+  3) 부팅 시 자동 실행 설정
+    systemctl enable pgagent_17
+    systemctl disable pgagent_17
+    - enable : 서버 재부팅 시 자동으로 시작
+    - disable : 부팅 시 자동 시작하지 않음
+
+  4) 설정 변경 반영 (override.conf 등 수정 후)
+    systemctl daemon-reload
+    systemctl restart pgagent_17
+    - daemon-reload : systemd가 변경된 설정 파일을 다시 읽음
+    - restart : 새 설정 적용
+
+  5) 현재 적용된 실행 명령/환경 확인
+    systemctl show -p ExecStart,Environment pgagent_17
+     - 실제 어떤 명령으로 실행되는지, 환경변수는 무엇이 적용됐는지 확인
+
+/********************************************************
+    4. 로그 수집 및 튜닝 관련 핵심 파라미터(쿼리 로그 수집 포함)
+********************************************************/
+
+1. 로그 수집 (csvlog 기준)
+
+logging_collector = on  
+log_destination = 'csvlog'
+log_directory = 'log' # 상대경로면 $PGDATA/log
+log_filename = 'postgresql-%Y-%m-%d'
+log_truncate_on_rotation = on
+log_rotation_age = 1d
+log_rotation_size = 0 # 크기 기준 회전 끔(나이로만 회전)
+
+# ---- Query logging / diagnostics ----
+log_min_duration_statement = 500ms # 500ms 넘는 쿼리만 로깅 (초기 권장값)
+log_lock_waits = on
+log_checkpoints = on
+log_temp_files = 1MB # 0은 모든 임시파일 로깅 → 로그폭증 위험, 1MB 권장
+
+2. 사전 오류 점검
+SELECT * FROM pg_file_settings WHERE error IS NOT NULL;
+
+3. 리로드로 반영되는 항목 적용
+SELECT pg_reload_conf();
+
+4.필요 시 재시작
+sudo systemctl restart postgresql-${PG_MAJOR}
+
+5.운영 팁
+  로그 디렉터리 퍼미션: $PGDATA/log 는 postgres:postgres 700~750 권장.
+
+ls -al /home/postgres/log/
+
+
+
+/***********************************************
+   5. 커넥션 - 상태에 따른 조치방법
+***********************************************/   
+
+● idle
+  트랜잭션 밖에서 놀고 있는(유휴) 세션 → 보통 문제 아님.
+● idle in transaction (aborted)
+  트랜잭션 안에서 오류가 나서 실패 상태로 방치된 세션 
+    → 반드시 정리 대상 (ROLLBACK 필요). 오래 방치되면 VACUUM/GC 지연, 잠금/커넥션 고갈 유발.
+    
+1) 상태 의미
+● idle
+  - 마지막 쿼리 끝나고 트랜잭션이 열려 있지 않은 유휴 세션.
+  - 일반적으로 무해. 다만 너무 많이 쌓이면 커넥션 낭비 → 풀링/커넥션 한도 조정 검토.
+
+● idle in transaction (aborted)
+  - 트랜잭션 중 오류가 발생했고, 그 이후 ROLLBACK이 안 된 채로 세션이 대기.
+  - 이 상태에서는 추가 SQL들이 “current transaction is aborted … ROLLBACK” 메시지와 함께 무시됨.
+  - 트랜잭션이 끝나지 않았기 때문에 스냅샷/리소스를 점유하고 VACUUM 진행을 막기도 함 
+     → 즉시 종료 또는 ROLLBACK 유도.    
+
+2) 지금 당장 할 일 (운영 핫픽스)
+A. 어떤 세션이 문제인지 파악    
+   
+-- 오래 방치된 세션(10분 이상) 우선 확인
+SELECT pid, usename, application_name, client_addr, state,
+       xact_start, state_change, wait_event_type, wait_event, query
+  FROM pg_stat_activity
+ WHERE state IN ('idle in transaction', 'idle in transaction (aborted)')
+   AND now() - state_change > interval '10 minutes'
+  ORDER BY state_change ASC
+;
+
+B. 안전하게 끊기
+  ● 먼저 애플리케이션/사용자에게 알려 정상 종료를 유도 (가능하면 가장 안전).
+  ● 불가하면 DB에서:
+  
+-- 먼저 cancel로 부드럽게 시도
+SELECT pg_cancel_backend(pid) 
+  FROM pg_stat_activity
+ WHERE pid = <문제 pid>
+;
+
+-- 효과 없으면 terminate (세션 강제 종료)
+SELECT pg_terminate_backend(pid) 
+  FROM pg_stat_activity
+ WHERE pid = <문제 pid>
+;
+※ 주의: 트랜잭션은 rollback됩니다. 운영 트래픽 시간대라면 영향 범위 확인 후 실행하세요.
+
+3) 재발 방지(강력 추천 설정)
+A. 트랜잭션 방치 타임아웃
+
+-- 트랜잭션 열어둔 채 유휴로 N분 넘으면 자동 종료 : <conf>
+idle_in_transaction_session_timeout = '5min';
+
+B. 너무 긴 쿼리/대기 제한
+
+-- 쿼리가 N분 넘으면 자동 cancel (필요 시) : <conf>
+statement_timeout = '5min';
+
+-- 잠금 대기 제한 (교착/장시간 대기 차단) :  <conf>
+lock_timeout = '30s';
+deadlock_timeout = '1s';
+
+C. 애플리케이션 측 필수 수정
+  ● 에러 발생 시 즉시 ROLLBACK (트랜잭션 블록 내 오류 후 계속 쿼리 보내지 않기).
+  ● DB 커넥션 풀(PgBouncer 등) 사용 시:
+    - transaction 모드 권장(세션 누수 감소).
+    - 커넥션 idle 최대시간 제한(예: max idle time).
+  ● ORM/드라이버 옵션:
+    - autocommit ON(필요한 경우) 또는 명시적 BEGIN/COMMIT/ROLLBACK 준수.
+    - 재시도 로직에서 트랜잭션 실패 후 반드시 ROLLBACK 후 재시도.
+
+D. 모니터링 & 로그
+  ● 주기적 점검 쿼리(예: 1~5분 간격):
+
+SELECT now() AS ts
+     , count(*) AS cnt
+     , count(*) FILTER (WHERE state='idle') AS idle_cnt     
+     , count(*) FILTER (WHERE state='idle in transaction') AS idle_in_xact_cnt
+     , count(*) FILTER (WHERE state='idle in transaction (aborted)') AS aborted_cnt
+  FROM pg_stat_activity
+WHERE state IN ('idle','idle in transaction (aborted)', 'idle in transaction')
+  AND now() - state_change > interval '10 minutes'
+  AND datname = current_database()
+  AND pid <> pg_backend_pid()
+  AND backend_type = 'client backend'
+  AND application_name <> 'pgAgent';
+  
+;
+
+  ● 서버 로그 튜닝(발생 시 추적 쉬움):
+    <conf>
+    log_min_duration_statement = 2000ms
+    log_line_prefix = '%m [%p] %u@%d %a %h '
+    log_connections = on
+    log_disconnections = on
+
+4) 자주 묻는 것 (FAQ)
+  ● idle 은 다 끊어야 하나요?
+    보통 아님. 다만 커넥션 수가 한계 근처면 풀링/한도 조정이 우선.
+  ● idle in transaction 과 idle in transaction (aborted)의 차이?
+    둘 다 트랜잭션이 열린 채 유휴. (aborted)는 오류 이후 실패 상태이므로 더 우선적으로 정리해야 합니다.
+  ● 강제 종료해도 되나요?
+    네. 영향 범위를 확인하고 cancel → terminate 순으로. 장시간 방치 시 VACUUM/잠금/저장공간 회수에 악영향을 줍니다.
+
+5) 바로 써먹는 원클릭(실무 예시)  
+   10분 넘은 “aborted” 즉시 종료
+   
+SELECT pg_terminate_backend(pid)
+FROM pg_stat_activity
+WHERE state IN ('idle in transaction (aborted)', 'idle in transaction')
+  AND now() - state_change > interval '10 minutes'
+  AND datname = current_database()
+  AND pid <> pg_backend_pid()
+  AND backend_type = 'client backend'
+  AND application_name <> 'pgAgent';
+  
+  ● 필수 권한 : 이 쿼리를 실행하는 DB 계정에 아래 권한이 있어야 합니다(잡이 실패하면 대부분 이 때문).
+    pg_signal_backend 은 PostgreSQL의 내장 역할(=내부 권한 그룹) 중 하나.
+    PostgreSQL 13부터 도입된 특수 권한(role)
+    이 권한을 가진 계정은 pg_cancel_backend()·pg_terminate_backend() 같은 세션제어함수를 실행가능.
+    원래는 슈퍼유저만 가능했지만, pg_signal_backend 권한을 주면 비슈퍼유저도 다른 세션 종료/취소 가능함.
+    
+GRANT pg_signal_backend TO <잡_실행_계정>;
+
+
+  ● 운용 파라미터 세트(보수적 예시)    
+    <conf>
+    idle_in_transaction_session_timeout = '5min'
+    statement_timeout = '10min'
+    lock_timeout = '30s'
+    deadlock_timeout = '1s'
+    
+    
+
+/********************************************
+   6. 커넥션 - idle 상태 조치방법
+********************************************/
+idle 자체는 무해하지만, 커넥션 슬롯을 잡아먹어 성능/가용성에 영향이 갈 수 있으므로, “누가/왜/어떻게 줄일지” 점검이 필요함.
+
+1) 현황 파악 (누가 많이 열어두나?)
+
+    -- 앱/유저/DB별 idle 개수
+    SELECT application_name, usename, datname, COUNT(*) AS cnt
+    FROM pg_stat_activity
+    WHERE state = 'idle'
+    GROUP BY 1,2,3
+    ORDER BY cnt DESC;
+    
+    -- 얼마나 오래 놀고 있나? (idle 30분↑)
+    SELECT pid, usename, application_name, datname, client_addr,
+           backend_start, state_change, now()-state_change AS idle_for, query
+    FROM pg_stat_activity
+    WHERE state = 'idle'
+      AND now() - state_change > interval '30 minutes'
+      --AND client_addr = '192.168.0.16'
+    ORDER BY state_change ASC;
+    
+    -- 전체 커넥션 사용 현황
+    SELECT numbackends, xact_commit, xact_rollback
+    FROM pg_stat_database 
+    WHERE datname = current_database();
+
+2) 당장 혼잡 완화 (필요 시)
+
+    “idle이 너무 많아 max_connections 근접” 같은 긴급상황이면, 오래된 것만 조심스럽게 종료:
+    ->
+    
+    -- 2시간 넘게 유휴인 세션만 종료 (자기 자신·pgAgent 제외)
+    SELECT pg_terminate_backend(pid)
+    FROM pg_stat_activity
+    WHERE state = 'idle'
+      AND now() - state_change > interval '2 hours'
+      AND backend_type = 'client backend'
+      AND application_name <> 'pgAgent'
+      AND pid <> pg_backend_pid();
+
+3) 재발 방지 (가장 중요)
+A. 서버 타임아웃  
+
+    -- 트랜잭션 밖에서 너무 오래 놀면 세션 종료 (예: 30분)
+    idle_session_timeout = '30min';  -- 'idle'에만 적용됨
+    
+    -- 트랜잭션 열린 채 유휴 차단(이미 권장치 적용하셨다면 OK)
+    idle_in_transaction_session_timeout = '5min';  -- 'idle in transaction'에만 적용됨
+    
+    SELECT pg_reload_conf();
+
+B. 커넥션 풀러(PgBouncer) 권장
+    ● pool_mode=transaction (세션 유휴 누수 방지, 강력 추천)
+    ● 주요 파라미터 예:
+      - server_idle_timeout = 60s (서버 커넥션 유휴 시 회수)
+      - max_client_conn은 애플리케이션 총 동시 접속 상한에 맞게
+      - default_pool_size/min_pool_size는 서비스 특성에 맞춰 보수적으로
+    ● 앱에서 DB 직접 연결 대신 PgBouncer를 거치면 idle 폭주가 크게 줄어듭니다.
+
+C. 애플리케이션/ORM 습관
+    ● 요청 처리 후 커넥션 close/return to pool 확실히.
+    ● 장시간 폴링/대기 코드가 DB 세션을 오래 붙잡지 않게.
+    ● 배치/잡은 작업 단위마다 연결하고 끝나면 닫기.
+    ● JDBC/Hikari 예: maxLifetime, idleTimeout, connectionTimeout 합리적 설정.
+
+4) 모니터링(간단 지표)
+    -- 5분마다 수집하기 좋은 요약
+    SELECT now() AS ts,
+           COUNT(*) FILTER (WHERE state='idle')                              AS idle,
+           COUNT(*) FILTER (WHERE state='idle in transaction')               AS idle_in_xact,
+           COUNT(*) FILTER (WHERE state='idle in transaction (aborted)')     AS aborted
+    FROM pg_stat_activity;
+
+5) 운영 가이드 요약
+    ● idle: 즉시 문제는 아님. 다만 30분~2시간 이상 쌓이면 “풀링/타임아웃/앱 반납” 이슈.
+    ● idle in transaction: 문제. 이미 타임아웃/정리 잡을 두셨듯이 관리 필요.
+    ● 권장 기본값:
+      - idle_session_timeout = 30min
+      - idle_in_transaction_session_timeout = 5min
+      - (선택) statement_timeout = 10min, lock_timeout = 30s
+
