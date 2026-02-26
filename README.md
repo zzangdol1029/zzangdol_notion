@@ -37,3 +37,4 @@ Notion에서 내보낸 문서를 **마크다운(.md) 기반 위키** 형태로 �
    ```bash
    python3 generate_wiki_index.py
    ```
+# zzangdol_notion
