@@ -1,0 +1,8 @@
+# Postgresql 설치 및 데이터 이관
+
+1. [Postgresql 설치](Postgresql%20%EC%84%A4%EC%B9%98%20%EB%B0%8F%20%EB%8D%B0%EC%9D%B4%ED%84%B0%20%EC%9D%B4%EA%B4%80/Postgresql%20%EC%84%A4%EC%B9%98.md)
+2. [데이터 이관](Postgresql%20%EC%84%A4%EC%B9%98%20%EB%B0%8F%20%EB%8D%B0%EC%9D%B4%ED%84%B0%20%EC%9D%B4%EA%B4%80/%EB%8D%B0%EC%9D%B4%ED%84%B0%20%EC%9D%B4%EA%B4%80.md)
+
+[Postgresql 설치](Postgresql%20%EC%84%A4%EC%B9%98%20%EB%B0%8F%20%EB%8D%B0%EC%9D%B4%ED%84%B0%20%EC%9D%B4%EA%B4%80/Postgresql%20%EC%84%A4%EC%B9%98.md)
+
+[데이터 이관](Postgresql%20%EC%84%A4%EC%B9%98%20%EB%B0%8F%20%EB%8D%B0%EC%9D%B4%ED%84%B0%20%EC%9D%B4%EA%B4%80/%EB%8D%B0%EC%9D%B4%ED%84%B0%20%EC%9D%B4%EA%B4%80.md)
