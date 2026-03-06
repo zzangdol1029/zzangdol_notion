@@ -1,0 +1,6 @@
+- [홈](/)
+- [AI 학습](/pages/ai-learning/INDEX.md)
+- [BBP](/pages/bbp/INDEX.md)
+- [대학원](/pages/graduate-school/INDEX.md)
+- [조달청 API](/pages/procurement-api-project/INDEX.md)
+- [제안작업](/pages/proposals/INDEX.md)

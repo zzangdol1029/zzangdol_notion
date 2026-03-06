@@ -1,0 +1,11 @@
+Traceback (most recent call last):
+  File "C:\project-docs\.automation\watcher.py", line 470, in <module>
+    main()
+    ~~~~^^
+  File "C:\project-docs\.automation\watcher.py", line 466, in main
+    run_loop(config)
+    ~~~~~~~~^^^^^^^^
+  File "C:\project-docs\.automation\watcher.py", line 367, in run_loop
+    print("\U0001f4cb 프로젝트 문서 감시 서비스 시작")
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+UnicodeEncodeError: 'cp949' codec can't encode character '\U0001f4cb' in position 0: illegal multibyte sequence

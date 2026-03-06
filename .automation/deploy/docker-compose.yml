@@ -1,0 +1,44 @@
+version: "3.8"
+
+services:
+  watcher:
+    build:
+      context: ../..
+      dockerfile: .automation/deploy/Dockerfile
+    container_name: project-docs-watcher
+    restart: always
+    volumes:
+      - ../../.automation/watcher-config.json:/app/.automation/watcher-config.json
+      - git-data:/app/.git
+    environment:
+      - PYTHONUNBUFFERED=1
+      - LANG=ko_KR.UTF-8
+    command: python .automation/watcher.py
+
+  slash-server:
+    build:
+      context: ../..
+      dockerfile: .automation/deploy/Dockerfile
+    container_name: project-docs-slash
+    restart: always
+    ports:
+      - "5000:5000"
+    volumes:
+      - ../../.automation/watcher-config.json:/app/.automation/watcher-config.json
+      - git-data:/app/.git
+    environment:
+      - PYTHONUNBUFFERED=1
+      - LANG=ko_KR.UTF-8
+    command: python .automation/slash-server.py --port 5000
+
+  web:
+    image: nginx:alpine
+    container_name: project-docs-web
+    restart: always
+    ports:
+      - "3000:80"
+    volumes:
+      - ../..:/usr/share/nginx/html:ro
+
+volumes:
+  git-data:

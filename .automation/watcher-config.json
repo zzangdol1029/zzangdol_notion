@@ -1,0 +1,19 @@
+{
+  "interval_seconds": 300,
+  "git_remote": "origin",
+  "git_branch": "master",
+
+  "notifications": {
+    "mattermost": {
+      "enabled": true,
+      "webhook_url": "http://192.168.0.23:8065/hooks/n6myhphzubrx9xnx9fqwikshsc"
+    }
+  },
+
+  "schedule": {
+    "deadline_alert_time": "09:00",
+    "digest_time": "09:05",
+    "weekly_reminder_day": "friday",
+    "weekly_reminder_time": "16:00"
+  }
+}
